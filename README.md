@@ -1,8 +1,10 @@
 # loxi-worker-sdk
-Generic worker SDK and native/WASM execution interfaces (Rust)
 
-Core V1 exact worker invocation, durable dedup and recovery-only reopening,
-authenticated host/transport, executor and independent stop-proof contracts.
-See [Worker SDK V1 contract and gates](docs/WORKER-SDK-V1.md).
-Grid and Architect are pinned dev-only integration dependencies. No remote
-authorization gate, production executor, provider or sandbox is included.
+Generic Rust Worker SDK for authenticated adapters to the single Node custody
+and invocation gate. Grid owns logical holds; Node owns physical charges,
+durable confirmation/barrier, execution, stop evidence and settlement application.
+No independent Worker journal, executor, sandbox, authority or network service.
+
+See [Worker SDK contract and gates](docs/WORKER-SDK-V1.md). Grid and Architect
+are pinned development-only dependencies for real contract integration tests;
+the Node, its authority and data provider in those tests are synthetic fixtures.

@@ -1,85 +1,167 @@
-# LOXI-38 — Worker SDK V1
+# Worker SDK — LOXI-75 contract integration
 
-Candidato Rust neutro, nativo Unix (macOS ARM64 comprobado), interfaces para adapters nativos/WASM; no runtime WASM integrado ni servicio de red. Usa exclusivamente Core V1 para wire, identidades, digest y reglas de binding. Dependencia normal Git privada Core rev `9313bd761f96da1b609326ef77dedbc1bc24bbb5`, tree `b1aa5a834e1fd338fe98ddc09c1f5070f3785fd0`. Grid rev `8229b6ebf03c16cf772a9a118bfb1441cda19c6f` tree `e3d6c61fa0929efb95431af372bafddbcf7d57d8` y Architect rev `4ac65d21b5f8e06bb430722b9ce479802e6c562a` tree `ffd203833dc0d36b55def998c0579c00c0051979` **sólo dev-dependencies**. Lock conserva pins. fs2 (lock), serde/serde_json (formato privado local), sha2 (checksum); sin dependencias inversas, semántica de dominio, legacy JSON/JWT, pagos, modelos, logística, instalación o despliegue.
+The filename is historical. This candidate implements the single current Core
+contract, replacing the obsolete autonomous Worker store and execution gate.
+It does not migrate, open, reset or delete prior Worker journals. Node/Execution
+Server is the only physical custody authority. Grid is the logical reservation
+and control authority. The SDK is a generic Rust facade, not an executor,
+process supervisor, sandbox, data provider, scheduler or network service.
 
-## 1. Custodia, registro y confianza
+## Exact composition
 
-`Worker` es servicio local de un solo escritor; no tiene listener, endpoint público, scheduler ni tareas en background. El integrador confiable mantiene un journal canónico por identidad física HostId y Grid, común a todos los alias, workers y dominios que compiten por recursos de ese host. Si múltiples procesos, usar el mismo journal y la misma autoridad de custodia; no montar otro journal para el mismo hardware. `Custody::provision_virgin` debe verificar host realmente nuevo/drenado, ruta canónica autorizada, continuidad de identidad física, control exclusivo de recursos y ausencia de procesos previos inciertos. `attach_existing` verifica identidad/ruta/custodia e impide sustituir un journal faltante por uno vacío. Custodia real vive en el host/supervisor de confianza durante toda la vida de procesos y reinicios, no se deduce de un path ni del valor de retorno del trait. No hay implementación permisiva/default. Los tests usan exclusivamente FixtureCustody para directorios temporales propios; no certifican exclusividad física. El lock de archivo por sí solo no bloquea otros runtimes ni descubre alias ocultos.
+| Dependency | Git revision | Tree | Scope |
+|---|---|---|---|
+| Core | `438486424682d558ef21d7c5b81b175b64a5f6d4` | `15400f9367ad2cc5ec02dd6683c8fbb0e3850e7f` | runtime |
+| Grid | `2657c1ef866b0c2fa072f37a2bd9d14a7ab954fc` | `f831ac5697799e535519943a9d324408287cce38` | dev only |
+| Architect SDK | `f87afc5b592844bd741bc6685e3f4ea131ab3c75` | `918cfbed214f6f190a5c8dc0c5ad3dfc503096d6` | dev only |
 
-`RegistrationChannel` es adaptador confiable del protocolo de registro Grid aprobado: autenticar endpoint/instance, challenge efímero, firma Ed25519 del worker exacto y respuesta/session autenticada; recuperar inventario confiable, membership de worker, perfiles/capabilities y observación originada por el Grid, con UTC confiable. No reimplementar envelopes ni aceptar observation desde un worker o usuario: Grid::registration_message y Grid::register en el adapter de prueba. Worker verifica Core, host/worker/epoch/report/connection/Grid, digests anuncio/inventario, slices exactos, expiración, no duplicar worker registrado y no registrar nuevos alias que solapen un hold activo. Máximo 1024 sesiones registradas por instancia. Conserva la observación y anuncio de registro sólo en memoria para comparar el binding de invocación; nunca es permiso cacheado. No reemplazo de sesión/epoch en una instancia; re-registro operativo después de restart no está habilitado. Heartbeats y secuencia firmada son responsabilidad de transporte Grid; heartbeat nuevo no renueva report, autorización ni deadline firmado.
+One Core; no new dependency. fs2/serde/serde_json are now only test dependencies.
+The fixture support is adapted from the pinned Architect integration and adds
+synthetic Node custody/effect adapters under tests only. No production code
+from another repository is duplicated.
 
-`LiveGate::with_live` es frontera obligatoria implementada por anfitrión confiable y autenticado. No es un DTO de red, ni un bool de confianza autodeclarado. En cada llamada verificar criptografía de ambos sobres Core (firma canonical body, issuer/key/algorithm/scope/audience-instance/purpose, política/generación), owner real y sesión vigentes, membership y revocación de todas las fuentes, anuncio/inventario/perfil/offer reales, disponibilidad física y custodia, conexión original, hold e intent durable exactos actualmente activos, ausencia de cancel/settlement y deadline runtime real de Grid. Obtener original observation Idle que ligó Admission y current observation ligada al mismo reporte y sesión, actual Held para ese hold exacto. Nunca fabricar Idle ni aceptar un assignment recibido como prueba suficiente. Mantener frontera serializada contra cambios de autorización y estado/cancel durante callback, revalidar al borde físico; si evidencia falta/ambigua/regresiva, no llamar callback y retornar error. Un callback FnOnce no puede restaurarse ni reusarse. No gate predeterminado: UnavailableLiveGate devuelve Unsupported. SDK conserva separación de autoridad, no firma credenciales de owner/admission ni implementa verificador permisivo. La criptografía se hace en adapter confiable; fixtures verifican con Registry.owner y PublicKey.verify del Grid real aprobado. Shape/Core bind nunca equivale a autenticación.
+## Authority and lifecycle
 
-**Brecha upstream concreta:** Grid::register devuelve SessionHandle (sólo accessors worker/connection), no GridObservation autenticada. Grid::Assignment sólo incluye task/grant/admission/hold/intent y secret, no snapshot original/current ni deadline runtime durable; full_binding, sessions/live/store son privados. Grid::entry es sólo estado owner-scoped, no consulta autenticada worker de hold/intent/observación/fence actual ni una operación serializada con invocación remota. Por eso NO hay un LiveGate de producción construido desde Assignment, ni una reconstrucción de observación por timestamps elegidos por el SDK. En tests se usa Grid real, reloj conocido y fixture de registro/observación/deadline, con firmas reales y vista de estado controlada; no una consulta viva productiva. El transporte debe proveer una frontera autenticada/serializada y continuidad real, sin reentrar el Grid desde su enqueue. Faltando API/garantía, bloqueado. Core/Grid/Architect no se modifican.
+- `Worker` borrows one `NodeIntegration`, which implements the approved Core
+  `NodeCustody` and `InvocationGate` with the very same opaque permit type.
+  Associated verified types belong to that integration. No default signer,
+  boolean authorization, serialized permit or SDK-owned physical journal.
+  Authentication must verify complete canonical signatures, current policy,
+  issuer/key/role/scope/host/connection, actual original journal and independently
+  authenticated current authority. The physical authority must serialize its
+  own checks and durable writes with the actual effect, including the post-flush
+  check. Structural Core validation is additional, not authority.
+- `RegistrationChannel` returns the exact authenticated atomic Grid observation
+  via `observe_node` in the local adapter. The SDK binds original challenge,
+  report, inventory, announcement and snapshot to the Grid observation; it does
+  not infer availability or authenticate identities by itself. Node performs
+  registration, snapshot/report production and signing.
+- `ConfirmationAssignment` binds original role5, owner grant, admission, hold,
+  placement preimages and signed evidence to Core. Node confirms atomically
+  against actual physical custody N, not a second logical Grid journal. Its
+  role6 wrapper must be exact; failures after a potentially durable commit are
+  uncertain. Original confirmation can be recovered; a lost positive ACK is
+  never proof of rejection. A fresh exact role13 fence with original role5 may
+  yield the original positive ACK or durable `NeverConfirmed`; no retry of
+  dispatch. A missing local row by itself proves nothing.
+- `InvocationHistory` holds the original signed role5/6/7/14, grant, admission,
+  task, hold, intent, optional original fence and recovery settlement binding.
+  Original relationships and original event times are checked; historical
+  validation does not revive expired credentials. Node authenticates history
+  and current start authority before `claim_invocation`. `New` means exact
+  durable role14 before an opaque one-use permit exists. The SDK checks the
+  role14 binding before passing the permit directly to that same Node's
+  `invoke_once`. A known barrier is only a status read, not a new claim.
+  `Existing` and `Conflict` never start. Invalid returned barrier or ambiguous
+  claim/effect leads to quarantine request and `Uncertain`, retaining N. A
+  successful `Accepted` means first effect accepted by Node; not a process
+  state, terminal result or physical stop evidence.
+- The dispatch deadline remains an exclusive bound on first effect, not a
+  universal runtime TTL. `max_execution_ms = None` means no negotiated runtime
+  cap; `Some` is an independent bound from the original role14 barrier. Node
+  computes and enforces both wall and monotonic edges, never renews the cap or
+  recreates a permit after restart. Continuation policy determines what happens
+  upon loss of fresh authority; authenticated revocation/cancellation is a
+  separate cause for stop. The SDK does not implement a watchdog or assert
+  physical stop. A runtime cap or deadline cannot release either hold.
+- Signed role8 cancel is authenticated and applied by the Node. The actual
+  supervisor must identify and stop the original execution and descendants
+  under its own authority; before-claim cancel closes first-effect authority.
+  No status/timeout/disconnect/cancel request is positive evidence of stop.
+- `recover_barrier` checks exact fresh recovery scope and delegates to Node's
+  original durable role14 read. `None` is not no-effect proof. `record_stop`
+  binds and authenticates the exact positive `ReleaseProof` and delegates
+  durable recording, retaining N. `SettlementChannel` reads the original
+  proof+receipt pair atomically under independent current worker/lease scope
+  (`Grid::read_worker_settlement` in tests). Neither an owner grant nor the
+  recovery binding grants that read scope. Node verifies the pair against
+  its original durable proof/history, applies the receipt atomically, and
+  returns the exact receipt. Repeated authenticated identical application is
+  a no-op; no repeated Grid settlement, signing, receipt fabrication or
+  release based on absence. A missing/denied/contradictory read is uncertain.
+  Old proof signature/scope and recovery preimages must be authenticated as
+  historical evidence, with current independent read authority.
 
-## 2. Invocación, deadline y journal durable
+## Data and publication
 
-`Assignment` es vista prestada de tipos Core (TaskRequest, SignedOwnerGrant, SignedAdmission, Hold, DispatchIntent), sin secret. El transport supervisor custodia preimagen de recovery commitment de modo privado y durable cuando corresponda; el SDK no registra ni entrega secret, firmas, grants o payloads al executor. `Worker::invoke` fusiona semántica WorkerInvocationJournal::claim_invocation con gate/adapter bajo préstamo exclusivo: ningún InvocationPermit sale de la biblioteca.
-1. Validar shape Core y correlación estable key/semantic digest, grant ID/digest, profile, hold.bind, intent.bind, host/Grid y FreeOnly. El primer LiveGate autentica/revalida todo. SDK vuelve a comprobar owner completo (authority/kind/subject) y session digest, expiry owner, policy exacta, Core Admission::bind con snapshot original e inventario/anuncio, current observation Held fresca y misma identidad de reporte/conexión, hold/intent actuales exactos, ventanas y deadline. No reutilizar grant/lease para otro perfil, worker, fence, época, report o digest. Registry/identidad/UTC de fuente confiable son precondiciones; esta biblioteca no verifica completitud remota por aritmética.
-2. Índice estable de task key (domain+owner+request) y lease único, derived WorkerInvocationKey (semantic_digest, admission_digest). Misma key/lease y hold+intent exactos => Existing, cualquier binding distinto sobre key/lease existente => Conflict. Fence nuevo estrictamente mayor al high-water local durable; conservador frente a mensajes atrasados. No particionar índices por epoch, session, dominio adicional o process. Se rechaza mismo worker activo o ResourceClaim que solape cualquier otro hold activo de este host, incluso alias de otro dominio. Si un nuevo enqueue solapa localmente, Busy y latch de cierre para esta instancia: no se deja en cola para ejecutar tras recibir un receipt atrasado.
-3. Una transacción local agrega hold+intent+claim estado Claimed, deadline absoluto y high fence. Debe terminar flush durable antes de invocar. No API para adquirir/perdonar claim separado, ni un permiso exportable. Si persistencia falla, poison, Uncertain(correlation), nunca asumir que el claim no quedó durable; no adapter.start.
-4. Después de flush, segundo LiveGate independiente, misma correlación y mismo deadline runtime, todas las condiciones vigentes. RevocationFreshness exige watermark completo autenticado, límite explícito, expiración exclusiva; signed dispatch deadline acotado por Core y owner/session/watermark. Runtime deadline debe ser el original real del Grid, <= dispatch deadline y <= now+max_runtime; no renovar al recibir. Se calcula deadline monotónico al primer check y se toma mínimo con el recalculado después de flush: elapsed durante persistencia no se recupera si UTC está estancado. EdgeClock del mismo host/time basis toma muestra fresca UTC/monotónica después de comprobaciones estructurales y justo antes de start; no regresión ni expiry. Mantener lock/serialización del gate hasta start; executor debe respetar deadline al efectuar launch, no bufferizar un permiso. Si algo falla post-claim, Unknown y retención; sin start. Latch local ante fuente invalidada/regresiva, pérdida de frescura, cualquier error de gate salvo conflicto histórico; no reactivar automáticamente. El host debe entregar revocación conocida mediante invalidate y llamar watchdog periódico; no sustituir watermark por heartbeat.
-5. Sólo una llamada `Executor::start(Execution)` con TaskRequest, correlación, claim y ProfileIdentity exacto verificado, deadline absoluto y monotónico, sin credenciales o capacidad de publicar. Adapter debe verificar artefacto/descriptor y pertenencia real al perfil, límites/custodia/sandbox, controlar todos procesos/hijos y efectos físicos, garantizar start inmediato acotado, identificar proceso durable y no retry. No se implementan modelos, lógica de dominio ni un sandbox/wasm runtime. Retorno Ok = invocación intentada/iniciada según contrato del adapter, no fin, resultado ni liberación. Err o falla de persistencia después de start = Uncertain, petición cooperativa de cancel cuando puede haber escapado efecto; no replay. Running se persiste después del start. Nunca restaurar autorización a partir de Claimed/Running/Unknown.
+`NodeDataGate` extends the same `NodeIntegration` for complete issue/read/
+stage/publish operations. No detachable permit or provider callback exposed
+by the SDK. `DataRequest` carries exact original history and typed target;
+the facade validates canonical shape, direction, purpose, audience, all
+correlation/digest links, payload reference, phase/window and cap bounds.
+Buffered reads/staging verify byte length and SHA-256; limit 16 MiB. The actual
+Node integration must authenticate current phase, current authority, local
+monotonic cap, target/descriptor, original/current consent, signature, quota
+and replay, mediate effects under its sole gate, and maintain private staging.
+For local Grid data it uses `EffectAuthority` and exact `LiveEffectRequest`;
+no bypass from an Architect-supplied ticket or status observation.
 
-Store Unix privado 0700, lock y snapshot 0600, lock exclusivo fs2 no bloqueante. Estado interno V1: SHA-256 + JSON cerrado que contiene frames Core mínimos hold/intent/ack/receipt, state, deadline, high fence/host/Grid. No nuevo wire. No payload/token/secret/firmas/grants ni log de bytes sensibles; owner/request y otros IDs mínimos necesarios para dedup/correlación se protegen con permisos privados. Validación de versión, checksum, frame cerrado, índices únicos key/lease/fence/receipt, correlación intent/hold/ack/receipt, solapamiento, host/Grid exacto y high fence. Límite 4096 rows, 32 MiB snapshot, margen 8192 bytes por activo para ACK/receipt; rechazo por agotamiento, jamás eviction/GC/reset. create_new pending, write+fsync file, rename atómico, fsync dir, publicar estado sólo tras éxito. Crear directorio sólo inexistente y sync parent. Cualquier fallo incluso preparación envenena instancia; pending sobreviviente => Corrupt, no roll-forward automático, no borrado. No se afirma resiliencia a filesystem/host malicioso, rollback de disco, pérdida de disco/power-loss físico, HA ni snapshot restore. Requiere almacenamiento local confiable y semántica fsync/rename. Complejidad snapshot completo, validación O(n²) acotada; no escala productiva.
+`PreBarrierRead` is not execution. `FirstEffectRead` is internal to
+`InvocationGate::invoke_once`: the exact fresh read is mediated under the
+same original permit, after durable role14. The public Worker data methods
+reject direct first-effect issue/read; a client cannot reconstruct first-effect
+permission. Acceptance is persisted separately from the barrier. `Active`
+requires that accepted evidence and current authorized effect scope, not a
+fresh start token or old owner TTL. A new active ticket may work after the old
+start window if continuation and the independent cap/current consent allow.
+`StageWrite` only stages private content; `ResultCommit` and its distinct
+publication scope are mandatory for publication. Neither publication nor
+module output grants stop authority. No automatic retries after uncertain
+provider entry, no reset or replay on reopen. A concrete deployment must
+preserve these properties across actual process/storage failures.
 
-**Reapertura deliberadamente recovery-only.** `open_recovery` verifica journal/lock/custodia exactos, conserva todos los tombstones y receipts, convierte activos a Unknown durable, no reconstruye permiso, sesión, deadline monotónico ni ACK original. Invocaciones históricas exactas sólo pueden retornar Existing/Conflict estructural como respuesta interna a transporte confiable (no autenticación de lectura pública ni permiso); toda tarea nueva, registro y nueva firma de ACK quedan RecoveryOnly. Ni SystemTime/Instant reiniciado, watermark ni la misma copia durable acreditan continuidad UTC tras fallo de escritura. No existe camino operativo de reapertura, incluso si se resolvieron holds: debe diseñarse/revisarse continuidad temporal autenticada independiente y custodia/estado físico postrestart, con autorización viva upstream; no relajar garantía ni crear otro store. Esta elección limita disponibilidad intencionalmente; no implementa fuente temporal real ni resumption de producción. Grid conserva su gate propio open_with_time. La recuperación autenticada y settlement de holds históricos sí pueden operar sin revivir ejecución.
+## Reproduction and evidence
 
-## 3. Cancelación, cierre positivo y settlement
-
-`ControlGate` autoriza señal de cancel exacta a partir de canal Grid autenticado. Cancel persiste CancelRequested antes de señal, jamás libera. Si la cancelación autenticada llega antes del claim o no corresponde a fila exacta, cierra nueva autoridad de invocación (sin inventar fila/hold). Adapter.cancel debe usar identidad durable proceso/lease/fence; no kill por nombre/PID reutilizable. En poison puede solicitar stop del proceso conocido sin afirmar persistencia; error/resultado ambiguo conserva hold. Watchdog usa deadline UTC y monotónico, solicita cancel sin liberar; caller debe conducir ticks periódicos y llamar invalidate ante revocación/disconnect/outage. No background thread. El adapter y custodio deben limitar runtime real y supervisar descendientes incluso si Worker se cae; no prometer que una señal detuvo nada.
-
-`OriginalStopAuthority` separado del executor: verificar evidencia positiva del proceso/socket originales y cese de **toda** actividad relevante incluyendo hijos/dispositivo/outputs, mismo correlation, estado terminal y result digest de dominio. No firma en base a exit solicitado, ausencia de ACK, timeout, epoch o booleano de un cliente. SDK sólo permite ACK de lease con intento de start en esta instancia y correlación exacta del journal, guarda ACK exacto durable antes de firmar; no firma tras restart. OriginalStopAuthority debe verificar nuevamente evidencia y autoridad actual al firmar el envelope WorkerAck exacto de Grid; keys privadas permanecen en firmante confiable, no se acepta firma supervisor como worker. El supervisor independiente autentica su propia evidencia y firma SupervisorAck; Grid::ack verifica ambas firmas y handle original. ACK completado/parcial incluye digest opaco de resultado, failed/cancelled no; no output ni publicación. AckReady conserva hold, incluso si Grid ya devolvió receipt a otro proceso y worker no lo recibió.
-
-`SettlementAuthority` autentica receipt de Grid durable y toda evidencia positiva/roles/credenciales actuales necesarias, no reconstruye un receipt a partir de status. Worker::settle exige ReleaseProof::matches_hold y SettlementReceipt::matches_proof, Ack coincide exactamente con ACK durable propio; Recovery requiere autoridad confiable que verificó SignedRecoveryBinding fresco, preimagen del commitment y supervisor independiente ante Grid, incluso con grant/owner vencido/revocado. Persistir receipt exacto y Settled en una transacción antes de excluir hold del conjunto activo; duplicado autenticado devuelve sólo mismo receipt, nunca modifica fence nuevo; diferente receipt/conflicto rechazado. No-enqueue no puede liberar una fila Worker que recibió assignment: `NoEnqueueChannel`/settle_never_enqueued es helper separado para supervisor de transporte, obtiene prueba positiva de que no escapó enqueue, verifica Core NoDispatchProof::bind con intent exacto presente/ausente, llama Grid con firma supervisor y autentica receipt exacto; no toca journal Worker ni infiere nada de ausencia local. Si Grid conoce enqueue rechaza. No default ni auto-retry. No hay force-release; ante missing evidence/receipt, retener capacidad aunque terminó lógicamente la tarea. Lost-admit/intent lookup, custodia del secret y transporte real todavía pendientes; receipt de recuperación no fabrica resultado.
-
-## 4. Datos, compatibilidad y límites
-
-DataTicket pertenece a scope DataAccess/DataPlane separado. `data_access` valida shape y correlación estructural básica exacta de ticket con assignment (audiencia/dirección/grant/lease/admission digest/profile/worker/epoch/report/connection/fence/recursos/deadline/ref read); incluso un ticket bien formado retorna Unsupported, sin bytes, provider, efecto o permiso. Core::DataTicket.bind completo + firma real + live hold/fence/cancel/TTL/membership/owner/policy/revocación serializada deben hacerse en un futuro gate real de datos del host/Architect. Grid aprobado no tiene esa API ni emisión de ticket. No se confunde validación estructural con autorización; no implementar provider, ticket issuance, staging/publish, streaming, output retrieval ni result interpretation. Architect SDK tiene LiveDataGate obligatorio y SettlementTransport owner-scoped aún sin APIs upstream; este SDK no lo sortea. No credentials ni contenido en logs/errores.
-
-No compatibilidad wire con Worker histórico, no copiar adaptadores legacy, JSON/JWT/auction id/estado libre, ni migrar/vaciar stores históricos. Core V1 y Grid control envelopes son contrato; adapter remoto futuro debe autenticar canal, limitar frames, proteger credenciales y correlaciones, no reentrar Grid, evitar buffering/retry/replay y conservar secret privado. La prueba local usa Grid real para registro/admit/dispatch/ack/reconcile/no-enqueue, no prueba red, supervisor físico independiente generalizado, revocación distribuida, fuente temporal real, sandbox nativo/WASM, producción ni exclusividad ante host malicioso. La única prueba de proceso ejecuta /usr/bin/true, verifica wait positivo del proceso hijo conocido y usa firma de supervisor fixture; no certifica un workload arbitrario ni todos descendientes. El crash helper real sale abruptamente 73 tras comprobar Claimed durable y escribir/fsync marker de una invocación, sin ejecución remota. El resto de executor/stop/custody/control/receipt es fixture sintético. Sin descargas/gasto.
-
-## 5. Reproducción y matriz
-
-Rust 1.88.0 aarch64-apple-darwin. CARGO_HOME propio ignorado .local/cargo-home; copias sólo cache/index y objetos Git existentes del Architect hermano (sin configuración, tokens, credenciales), seed local del commit Architect aprobado con git CLI file-only y registry crates.io reemplazado por carpeta vacía (primer resolve falla esperado tras obtener objeto local), luego cargo generate-lockfile --offline. No activar red ni path dependency. Verificar objetos/trees exactos y clean en hermanos, no cambiar sus refs.
+Rust 1.88.0, aarch64-apple-darwin. Existing shared offline Cargo home under
+`../loxi-orchestrator-contract/target/c2-contract/cargo-home`; the exact
+Architect object was seeded from the verified local `loxi-architect-sdk-duration-qa`
+checkout into Cargo's existing repository-name/hash cache location using
+Git file-only transport. No path dependency or network; missing cache is a
+blocker, not permission to download. Target separate; debug info and incremental
+builds disabled for available disk space.
 
 ```sh
-test "$(git -C ../loxi-core rev-parse 9313bd761f96da1b609326ef77dedbc1bc24bbb5^{tree})" = b1aa5a834e1fd338fe98ddc09c1f5070f3785fd0
-test "$(git -C ../loxi-orchestrator rev-parse 8229b6ebf03c16cf772a9a118bfb1441cda19c6f^{tree})" = e3d6c61fa0929efb95431af372bafddbcf7d57d8
-test "$(git -C ../loxi-architect-sdk rev-parse 4ac65d21b5f8e06bb430722b9ce479802e6c562a^{tree})" = ffd203833dc0d36b55def998c0579c00c0051979
-mkdir -p .local/cargo-home/registry .local/empty-source
-# Sólo si todavía no existen las carpetas correspondientes:
-cp -R ../loxi-architect-sdk/.local/cargo-home/registry/index .local/cargo-home/registry/
-cp -R ../loxi-architect-sdk/.local/cargo-home/registry/cache .local/cargo-home/registry/
-cp -R ../loxi-architect-sdk/.local/cargo-home/git .local/cargo-home/
-export CARGO_HOME="$PWD/.local/cargo-home"
-# Sólo si falta el objeto local, seed file-only; error de registry vacío esperado.
-CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_ALLOW_PROTOCOL=file \
- GIT_CONFIG_COUNT=3 \
- GIT_CONFIG_KEY_0="url.file://$(cd ../loxi-core && pwd)/.insteadOf" \
- GIT_CONFIG_VALUE_0=https://github.com/loxi-network/loxi-core.git \
- GIT_CONFIG_KEY_1="url.file://$(cd ../loxi-orchestrator && pwd)/.insteadOf" \
- GIT_CONFIG_VALUE_1=https://github.com/loxi-network/loxi-orchestrator.git \
- GIT_CONFIG_KEY_2="url.file://$(cd ../loxi-architect-sdk && pwd)/.insteadOf" \
- GIT_CONFIG_VALUE_2=https://github.com/loxi-network/loxi-architect-sdk.git \
- cargo --config 'source.crates-io.replace-with="empty"' \
- --config "source.empty.directory=\"$PWD/.local/empty-source\"" check --locked
-cargo fmt --check
-cargo check --offline --locked
-cargo test --offline --locked
+export PATH="$HOME/.rustup/toolchains/1.88.0-aarch64-apple-darwin/bin:$PATH"
+export CARGO_HOME="$(cd ../loxi-orchestrator-contract/target/c2-contract/cargo-home && pwd)"
+export CARGO_TARGET_DIR="$PWD/target/worker-duration-node"
+export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+cargo fmt --all --check
+cargo check --all-targets --offline --locked
+cargo test --all-targets --offline --locked
+cargo doc --no-deps --offline --locked
+cargo test --doc --offline --locked
+cargo tree --offline --locked -i loxi-core
 git diff --check
 ```
 
-Tests sólo bajo target/test-state (ignorado), identidades/credenciales sintéticas, permisos temporales restaurados. No descargas ni servicios externos. Si falta cache reportar bloqueo. Matriz:
+Tests use real pinned Grid and Architect interfaces; identities/signatures,
+Node time/authority/custody/supervisor and provider are controlled fixtures.
+The fixture's fsync/rename journal is only test evidence, not a proposed
+production store. Test-created temporary directories are isolated under
+`target/test-state`. The crash helper exits an actual subprocess after durable
+barrier and a marker; another case waits for a known `/usr/bin/true` child.
+Those cases do not establish physical isolation, resource quotas, descendant
+stop or production durability for arbitrary workloads.
 
-| Gate | Test | Límite |
-|---|---|---|
-| Grid exacto, registro firmado, dos dominios, claim durable, aliases | real_grid_two_domains_durable_claim_ack_receipt_and_overlap; two_domains_sequential_after_exact_receipt_late_ack_cannot_release_new_fence | fixtures de live authorization/custodia |
-| Preinvoke auth, owner exacto, report/hold/expiry/revocación después de flush, edge/monotónico | adversarial_preinvoke_auth_and_post_flush_revalidation; no_live_gate_or_mismatched_correlation_no_effect | firmas reales; fuente/gate live controlados |
-| Timeout/cancel/unknown, cancel antes de claim | watchdog_monotonic_timeout_is_cancel_only_and_data_unavailable; authenticated_cancel_before_claim_closes_invocation; cancel_timeout_unknown_restart_and_recovery | señales simuladas, sin release por timeout |
-| Lock, restart/epoch, fallos pre/postclaim y pending | cancel_timeout_unknown_restart_and_recovery; persistence_failure_before_pending_and_recovery_only; persistence_failure_after_start_quarantines_and_never_replays | recuperación-only, fuente operativa independiente pendiente |
-| Crash tras claim | abrupt_process_exit_after_durable_claim_never_replays + crash_helper | proceso real, efecto adapter marker |
-| Cierre positivo y settlement | local_child_exit_positive_evidence_not_ttl; no_enqueue_requires_independent_positive_transport_proof; two_domains_sequential_after_exact_receipt_late_ack_cannot_release_new_fence | hijo local real conocido; prueba/supervisor de fixture, no proof físico generalizado |
-| Data ticket | watchdog_monotonic_timeout_is_cancel_only_and_data_unavailable | gate vivo, emisión y publicación pendientes |
+| Historical or new objective | Integration case |
+|---|---|
+| Exact registration, domains, original claim, physical vs logical charge, quotas, receipt replay | `real_grid_two_domains_durable_barrier_receipt_and_quota` |
+| Auth, exact signed binding, post-flush UTC/mono/revocation/outage, no re-execution | `adversarial_preinvoke_and_post_barrier_edges` |
+| No universal TTL, Some/None cap, both continuation policies, no release by timeout | `duration_optional_cap_and_continuation_are_not_start_ttl` |
+| Before-claim cancel, unknown retention, stale receipt cannot release new fence | `authenticated_cancel_before_claim_and_late_receipt_never_release_new_fence` |
+| Lost role14, owner revoked, fresh recovery, positive stop/no-effect, original receipt read, denied or contradictory scopes, repeat | `lost_barrier_and_receipt_recovery_after_revocation_and_reopen` |
+| Lost positive role6 vs role13 NeverConfirmed, positive NeverEnqueued proof | `lost_role6_and_positive_never_confirmed_fence` |
+| Lock, pending corruption, before/after effect failures, recovery-only | `persistence_failure_before_and_after_effect_and_recovery_only` |
+| Real abrupt exit after durable barrier and effect marker, no replay | `abrupt_process_exit_after_durable_barrier_never_replays` + `crash_helper` |
+| Known child exit and positive proof, never TTL release | `actual_child_exit_positive_evidence_not_timeout` |
+| Actual Grid F2 issue/read/stage/publish, same permit, binding/authority, cumulative quota/replay | `actual_grid_data_gate_first_effect_and_separate_publication` |
+| Fresh active data after old TTL, mono cap and revocation | `current_data_after_old_ttl_optional_cap_and_revocation` |
+| Expiry and corrupt content before disclosure, no retry | `pre_effect_expired_ticket_and_corrupt_payload_never_disclosed` |
+| No publication without staged object, uncertain entry not retried | `result_without_private_stage_is_uncertain_and_not_replayed` |
 
-PASS local condicionado a revisión independiente. Bloqueos de integración: fuente live de autoridad/observación/intent/hold/runtime y serialización, custodia real, fuente temporal independiente y reapertura operativa, transporte/lookup/receipt auténticos, proof físico generalizado, Worker/Architect data plane y publicación. No PASS distribuido.
+Pending independent review and QA on exact candidate. Production integration
+requires the real Node/Execution Server implementation of the approved custody,
+verification, live gate and stop seams, transport identity and independently
+authenticated current authority/time, durable effect accounting and private
+provider. This SDK does not claim these physical or distributed guarantees.
