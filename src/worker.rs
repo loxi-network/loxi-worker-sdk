@@ -1,826 +1,599 @@
-pub use crate::journal::InvocationState;
-use crate::{
-    journal::{Row, Store},
-    Error, Result,
-};
+pub use crate::journal::{HistoricalConfirmation, InvocationHistory, SettlementEvidence};
+use crate::{Error, Result};
 use loxi_core::*;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use sha2::{Digest as _, Sha256};
 
-/// Borrowed exact Grid envelope. Recovery secret is deliberately excluded:
-/// transport/supervisor owns custody, never pass it to executor or journal.
-pub struct Assignment<'a> {
-    pub task: &'a TaskRequest,
+/// Exact original role5 and placement preimages. The Node authenticates all
+/// values and supplies its own time, local policy, N and authority evidence.
+pub struct ConfirmationAssignment<'a> {
+    pub hold: &'a Hold,
     pub grant: &'a SignedOwnerGrant,
     pub admission: &'a SignedAdmission,
-    pub hold: &'a Hold,
-    pub intent: &'a DispatchIntent,
+    pub request: &'a SignedControl,
+    pub inputs: BindingInputs<'a>,
+    pub evidence: PlacementEvidence<'a>,
 }
-/// Operator's trusted custody boundary. A single canonical directory/lock
-/// covers all aliases of this physical host and Grid. Provision only a
-/// genuinely virgin, drained host; never replace lost journals or change IDs
-/// to bypass holds. No SDK can infer hardware ownership from a path.
-pub trait Custody {
-    fn provision_virgin(&mut self, dir: &Path, host: HostId, grid: ServiceId) -> Result<()>;
-    fn attach_existing(&mut self, dir: &Path, host: HostId, grid: ServiceId) -> Result<()>;
+
+pub struct VerifiedConfirmation<N: NodeCustody> {
+    pub owner: N::VerifiedOwner,
+    pub admission: N::VerifiedAdmission,
+    pub request: N::VerifiedControl,
 }
-/// Authenticated registration response from a trusted transport adapter.
-/// Uses the Grid's challenge/registration signature protocol, not a new wire.
-#[derive(Clone)]
+pub struct VerifiedStart<N: NodeCustody> {
+    pub owner: N::VerifiedOwner,
+    pub admission: N::VerifiedAdmission,
+    pub confirmation: N::VerifiedControl,
+    pub start: N::VerifiedControl,
+}
+pub struct VerifiedFence<N: NodeCustody> {
+    pub original: N::VerifiedControl,
+    pub recovery: N::VerifiedRecovery,
+    pub fence: N::VerifiedControl,
+}
+pub struct VerifiedSettlement<N: NodeCustody> {
+    pub proof: N::VerifiedRelease,
+    pub receipt: N::VerifiedControl,
+}
+
+/// Mandatory integration with the single Node custody and physical gate.
+/// Associated verified values are private to that integration; no SDK
+/// constructor/default implementation authenticates them. The implementation
+/// verifies the exact wrappers, independent identities, original journal,
+/// current authority and continuity. Core custody operations must revalidate
+/// under the actual serialized Node boundary, including after fsync.
+/// Existing historical operations use fresh independent status/read scope,
+/// never revive expired owner/start authorization. No returned boolean is a
+/// permission. This trait adds authentication to the existing Core seam;
+/// it does not add another ledger, scheduler or supervisor.
+pub trait NodeIntegration:
+    NodeCustody<Error = Error>
+    + InvocationGate<Permit = <Self as NodeCustody>::InvocationPermit, Error = Error>
+    + Sized
+{
+    fn authenticate_confirmation(
+        &mut self,
+        a: &ConfirmationAssignment<'_>,
+    ) -> Result<VerifiedConfirmation<Self>>;
+    fn authenticate_start(&mut self, history: &InvocationHistory) -> Result<VerifiedStart<Self>>;
+    fn authenticate_fence(
+        &mut self,
+        history: &InvocationHistory,
+        recovery: &SignedRecoveryBinding,
+        fence: &SignedControl,
+    ) -> Result<VerifiedFence<Self>>;
+    fn authenticate_recovery(
+        &mut self,
+        history: &InvocationHistory,
+        recovery: &SignedRecoveryBinding,
+    ) -> Result<Self::VerifiedRecovery>;
+    fn authenticate_cancel(&mut self, command: &SignedControl) -> Result<Self::VerifiedControl>;
+    /// Independent positive stop/no-effect proof, exact durable history and
+    /// current scope; a module result or timeout is never sufficient.
+    fn authenticate_stop(
+        &mut self,
+        history: &InvocationHistory,
+        proof: &ReleaseProof,
+    ) -> Result<Self::VerifiedRelease>;
+    /// Read the original Node history under authenticated current status
+    /// scope. No reconstructed permit, no inference of no effect.
+    fn read_history(&mut self, correlation: &LeaseCorrelation) -> Result<InvocationHistory>;
+    /// Validate the original Grid proof/receipt pair and own durable positive
+    /// stop/no-effect record against current historical-read authority. Do
+    /// not require an expired proof to be reissued or make a fresh settlement
+    /// authorization out of the historical binding.
+    fn authenticate_settlement(
+        &mut self,
+        history: &InvocationHistory,
+        evidence: &SettlementEvidence,
+    ) -> Result<VerifiedSettlement<Self>>;
+}
+
+/// Adapter to Grid::read_worker_settlement, with its independent, currently
+/// authenticated WorkerSettlement scope for this exact original worker/lease.
+/// None is authenticated absence; denial, outage or partial read is an error.
+/// No fresh settle, signing or mutation is allowed at this boundary.
+pub trait SettlementChannel {
+    fn read_settlement(
+        &mut self,
+        correlation: &LeaseCorrelation,
+    ) -> Result<Option<SettlementEvidence>>;
+}
+
+/// An atomic authenticated Grid observation. Structural verification does not
+/// establish availability or physical custody.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Registration {
     pub inventory: ResourceInventory,
     pub announcement: WorkerAnnouncement,
-    pub observation: GridObservation,
+    pub snapshot: NodeSnapshot,
+    pub challenge: SignedControl,
+    pub report: SignedControl,
+    pub observation: SignedControl,
 }
 impl Registration {
-    fn check(&self, host: HostId, grid: ServiceId, now: u64) -> Result<()> {
-        self.inventory.validate()?;
-        self.announcement.validate()?;
+    pub fn validate(&self) -> Result<()> {
+        self.challenge.validate()?;
+        self.report.validate()?;
         self.observation.validate()?;
-        self.inventory.validity.live(now, 0)?;
-        let a = &self.announcement;
-        let o = &self.observation;
-        if self.inventory.host != host
-            || self.inventory.worker != a.worker
-            || o.grid != grid
-            || o.worker != a.worker
-            || o.epoch != a.epoch
-            || o.report != a.report
-            || o.announcement_digest != digest(a)?
-            || o.inventory_digest != digest(&self.inventory)?
-            || o.observed_ms > now
-            || o.authenticated_until_ms <= now
-            || a.declared_resources
-                .0
-                .iter()
-                .any(|s| !self.inventory.slices.0.contains(s))
-        {
+        let (
+            ControlBody::RegistrationChallenge(c),
+            ControlBody::NodeReport(r),
+            ControlBody::GridObservation(o),
+        ) = (
+            &self.challenge.message.body,
+            &self.report.message.body,
+            &self.observation.message.body,
+        )
+        else {
             return Err(Error::Correlation);
-        }
+        };
+        o.bind(r, c, &self.announcement, &self.inventory, &self.snapshot)?;
+        c.validity
+            .live(self.report.message.context.validity.issued_ms, 0)?;
         Ok(())
     }
 }
+
+/// Adapter to Grid::observe_node using the actual authenticated session
+/// handle. Registration and report signing remain at the Node, not the SDK.
 pub trait RegistrationChannel {
-    /// Verify trusted inventory and membership, authenticate Grid endpoint
-    /// and challenge, sign exact announcement with the worker's own key.
-    /// Return Grid-authenticated observation and trusted UTC, not local guesses.
-    /// Must not replace an unresolved session or advertise aliases as free.
-    fn register(
-        &mut self,
-        inventory: &ResourceInventory,
-        announcement: &WorkerAnnouncement,
-    ) -> Result<(Registration, u64)>;
+    fn read_registration(&mut self, worker: WorkerId) -> Result<Registration>;
 }
-/// Same trusted UTC and non-regressive monotonic basis as the live view.
-/// Fresh sampling at the invocation edge; not a cross-restart clock.
-pub trait EdgeClock {
-    fn sample(&self) -> Result<(u64, u64)>;
-}
-/// Trusted current authority view, delivered ONLY by LiveGate under its
-/// serialized authorization boundary. The original Idle snapshot is used
-/// for Core::bind; current availability must be Held for this exact hold.
-pub struct LiveView<'a> {
-    pub owner: &'a Owner,
-    pub owner_session: Digest,
-    pub owner_expires_ms: u64,
-    pub policy: &'a DomainPolicy,
-    pub profile: &'a ProfileIdentity,
-    pub offer: &'a Offer,
-    pub registration: &'a Registration,
-    pub original_observation: &'a GridObservation,
-    pub active_hold: &'a Hold,
-    pub recorded_intent: &'a DispatchIntent,
-    pub now_ms: u64,
-    pub monotonic_ms: u64,
-    pub edge_clock: &'a dyn EdgeClock,
-    pub confirmed_through_ms: u64,
-    pub revocation: RevocationFreshness,
-    /// Trusted Grid's actual runtime deadline, not recomputed at worker receive.
-    pub runtime_deadline_ms: u64,
-}
-/// Mandatory trusted host integration. Verify both real signatures, scopes,
-/// owner/session and membership, exact current inventory/profile/observation,
-/// Grid/connection, durable hold AND intent, absence of cancel/settlement,
-/// fresh complete revocation evidence, trusted UTC and physical custody.
-/// Hold the serialization boundary throughout callback, revalidate immediately
-/// before executor invocation/data effect. No cached permits, no caller supplied
-/// views. The SDK checks structural correlations independently.
-/// The gate must not invoke callback on unavailable or ambiguous evidence,
-/// and must return callback result faithfully, never mask an error.
-/// No implementation based solely on Grid's received Assignment is safe.
-pub trait LiveGate {
-    fn with_live<T>(
-        &mut self,
-        a: &Assignment<'_>,
-        op: impl FnOnce(LiveView<'_>) -> Result<T>,
-    ) -> Result<T>;
-}
-pub struct UnavailableLiveGate;
-impl LiveGate for UnavailableLiveGate {
-    fn with_live<T>(
-        &mut self,
-        _: &Assignment<'_>,
-        _: impl FnOnce(LiveView<'_>) -> Result<T>,
-    ) -> Result<T> {
-        Err(Error::Unsupported)
+pub fn registration(
+    worker: WorkerId,
+    host: HostId,
+    grid: ServiceId,
+    channel: &mut impl RegistrationChannel,
+) -> Result<Registration> {
+    let r = channel.read_registration(worker)?;
+    r.validate()?;
+    if r.inventory.worker != worker || r.inventory.host != host || r.announcement.grid != grid {
+        return Err(Error::Correlation);
     }
+    Ok(r)
 }
-/// Opaque native/WASM adapter input, no owner grant, signature, secret or
-/// data-provider capability. Adapter must use exact profile artifact and
-/// enforce resource custody/sandbox; must not spawn untracked descendants.
-/// Start is bounded, nonblocking, at most one attempt. An Err is uncertain.
-pub struct Execution<'a> {
-    pub task: &'a TaskRequest,
-    pub correlation: &'a LeaseCorrelation,
-    pub resources: &'a ResourceClaim,
-    pub profile: &'a ProfileIdentity,
-    pub deadline_ms: u64,
-    pub monotonic_deadline_ms: u64,
-}
-pub trait Executor {
-    fn start(&mut self, execution: Execution<'_>) -> Result<()>;
-    /// Cooperative signal only. Exact durable process/lease/fence mapping,
-    /// no PID reuse or generic process-name kill. Never proves stop.
-    fn cancel(&mut self, correlation: &LeaseCorrelation) -> Result<()>;
-}
-pub trait ControlGate {
-    /// Verify authenticated Grid cancellation command for exact live/historical
-    /// correlation. Expired execution grant is not cancellation authority.
-    fn authorize_cancel(&mut self, correlation: &LeaseCorrelation) -> Result<()>;
-}
-/// Independent positive evidence, not an executor's self-reported success.
-/// The implementation must verify physical cessation of all relevant activity
-/// and outputs, bind original process/connection, and sign only this exact
-/// canonical ACK using the registered worker key and Grid WorkerAck envelope.
-/// No signature based on timeout, exit request or silence.
-pub trait OriginalStopAuthority {
-    fn stopped(&mut self, correlation: &LeaseCorrelation) -> Result<TerminalAck>;
-    fn sign_ack(&mut self, ack: &TerminalAck) -> Result<[u8; 64]>;
-}
-/// Trusted authenticated settlement channel. It verifies receipt originates
-/// from the configured Grid's durable settlement, authenticates supervisor
-/// stop/no-enqueue evidence, current scoped recovery authorization, and
-/// verifies exact proof against the historical hold. Never a caller assertion.
-/// For recovery this includes signed RecoveryBinding and secret custody at
-/// the transport; neither secret nor credentials are persisted by Worker.
-/// No-enqueue evidence belongs to transport supervisor before worker receives
-/// assignment; this SDK cannot establish it from absence of its own journal.
-pub trait SettlementAuthority {
-    fn authenticate_receipt(
-        &mut self,
-        hold: &Hold,
-        proof: &ReleaseProof,
-        receipt: &SettlementReceipt,
-    ) -> Result<()>;
-}
-/// Independent authenticated transport supervisor, not a worker's inference
-/// from a missing local row. Must prove that no enqueue could have escaped
-/// and submit the exact proof to the configured Grid with the required
-/// supervisor signature and fresh authorization.
-pub trait NoEnqueueChannel {
-    fn positive_proof(
-        &mut self,
-        hold: &Hold,
-        intent: Option<&DispatchIntent>,
-    ) -> Result<NoDispatchProof>;
-    fn settle_never_enqueued(&mut self, proof: &NoDispatchProof) -> Result<SettlementReceipt>;
-}
-/// Transport-side settlement only. Never updates any worker invocation
-/// journal or frees a worker row. Absence of an intent is not evidence.
-pub fn settle_never_enqueued(
-    hold: &Hold,
-    intent: Option<&DispatchIntent>,
-    channel: &mut impl NoEnqueueChannel,
-) -> Result<SettlementReceipt> {
-    hold.validate()?;
-    let proof = channel.positive_proof(hold, intent)?;
-    proof.bind(hold, intent)?;
-    let receipt = channel
-        .settle_never_enqueued(&proof)
-        .map_err(|_| Error::Uncertain)?;
-    receipt
-        .matches_proof(&ReleaseProof::NeverDispatched(proof))
-        .map_err(|_| Error::Uncertain)?;
-    Ok(receipt)
-}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Invocation {
-    Started(LeaseCorrelation),
+    /// First effect accepted by the Node gate; not a result, a process state,
+    /// or evidence that a process is still running.
+    Accepted {
+        correlation: LeaseCorrelation,
+        barrier: SignedControl,
+    },
     Existing,
     Conflict,
     Uncertain(LeaseCorrelation),
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InvocationStatus {
-    pub correlation: LeaseCorrelation,
-    pub state: InvocationState,
-    pub receipt: Option<SettlementReceipt>,
+
+/// Borrow the sole Node integration. No SDK-owned state can grant authority,
+/// persist a physical charge, reconstruct a permit, or enforce a deadline.
+pub struct Worker<'a, N> {
+    node: &'a mut N,
 }
-pub struct SignedAck {
-    pub ack: TerminalAck,
-    pub signature: [u8; 64],
-}
-pub struct Worker {
-    store: Store,
-    registrations: BTreeMap<WorkerId, Registration>,
-    // Reopened stores are recovery-only until a separately reviewed source
-    // of cross-restart trustworthy time/physical custody exists.
-    recovery_only: bool,
-    last_now: Option<u64>,
-    last_mono: Option<u64>,
-    watermark: Option<u64>,
-    blocked: bool,
-    deadlines: BTreeMap<LeaseId, u64>,
-    attempted: BTreeSet<LeaseId>,
-}
-impl Worker {
-    pub fn create(
-        dir: &Path,
-        host: HostId,
-        grid: ServiceId,
-        custody: &mut impl Custody,
-    ) -> Result<Self> {
-        if host.0 == [0; 16] || grid.0 == [0; 16] {
-            return Err(Error::Invalid);
-        }
-        custody.provision_virgin(dir, host, grid)?;
-        Ok(Self::new(Store::create(dir, host, grid)?, false))
+impl<'a, N: NodeIntegration> Worker<'a, N> {
+    pub fn new(node: &'a mut N) -> Self {
+        Self { node }
     }
-    pub fn open_recovery(
-        dir: &Path,
-        host: HostId,
-        grid: ServiceId,
-        custody: &mut impl Custody,
-    ) -> Result<Self> {
-        custody.attach_existing(dir, host, grid)?;
-        Ok(Self::new(Store::open(dir, host, grid)?, true))
-    }
-    fn new(store: Store, recovery_only: bool) -> Self {
-        Self {
-            store,
-            registrations: BTreeMap::new(),
-            recovery_only,
-            last_now: None,
-            last_mono: None,
-            watermark: None,
-            blocked: false,
-            deadlines: BTreeMap::new(),
-            attempted: BTreeSet::new(),
-        }
-    }
-    pub fn register(
-        &mut self,
-        inventory: &ResourceInventory,
-        announcement: &WorkerAnnouncement,
-        channel: &mut impl RegistrationChannel,
-    ) -> Result<()> {
-        self.store.check()?;
-        if self.recovery_only {
-            return Err(Error::RecoveryOnly);
-        }
-        if self.blocked {
-            return Err(Error::Stale);
-        }
-        inventory.validate()?;
-        announcement.validate()?;
-        if inventory.host != self.store.state.host
-            || inventory.worker != announcement.worker
-            || announcement
-                .declared_resources
-                .0
-                .iter()
-                .any(|s| !inventory.slices.0.contains(s))
-        {
-            return Err(Error::Correlation);
-        }
-        if self.registrations.contains_key(&announcement.worker) || self.registrations.len() >= 1024
-        {
-            return Err(Error::Busy);
-        }
-        if self
-            .store
-            .state
-            .rows
-            .iter()
-            .filter(|r| r.active())
-            .any(|r| {
-                r.hold.worker == announcement.worker
-                    || r.hold.resources.slices.0.iter().any(|s| {
-                        announcement
-                            .declared_resources
-                            .0
-                            .iter()
-                            .any(|a| a.overlaps(s))
-                    })
-            })
-        {
-            return Err(Error::Busy);
-        }
-        let (registration, now) = channel.register(inventory, announcement)?;
-        registration.check(self.store.state.host, self.store.state.grid, now)?;
-        if registration.inventory != *inventory
-            || registration.announcement != *announcement
-            || registration.observation.availability != Availability::Idle
-        {
-            return Err(Error::Correlation);
-        }
-        if self.last_now.is_some_and(|t| now < t) {
-            self.blocked = true;
-            return Err(Error::Stale);
-        }
-        self.last_now = Some(now);
-        self.registrations.insert(announcement.worker, registration);
-        Ok(())
-    }
-    fn shape(&self, a: &Assignment<'_>) -> Result<WorkerInvocationKey> {
-        a.task.validate()?;
+
+    pub fn confirm(&mut self, a: &ConfirmationAssignment<'_>) -> Result<SignedControl> {
         a.grant.validate()?;
         a.admission.validate()?;
-        a.hold.validate()?;
-        a.intent.validate()?;
-        let b = &a.admission.body;
-        if a.task.key != a.hold.key
-            || a.task.semantic_digest()? != a.hold.semantic_digest
-            || a.grant.body.key != a.task.key
-            || a.grant.body.requirement_digest != a.hold.semantic_digest
-            || b.grant != a.grant.body.grant
-            || b.grant_digest != digest(&a.grant.body)?
-            || b.profile != a.task.requirement.profile
-            || a.hold.grid != self.store.state.grid
-            || a.hold
-                .resources
-                .slices
-                .0
-                .iter()
-                .any(|s| s.host != self.store.state.host)
-            || a.task.requirement.policy.payment != PaymentPolicy::FreeOnly
+        a.request.validate()?;
+        a.hold.bind(&a.admission.body)?;
+        let ControlBody::ConfirmRequest(request) = &a.request.message.body else {
+            return Err(Error::Correlation);
+        };
+        request.bind(a.hold, &a.admission.body)?;
+        if a.inputs.grant != &a.grant.body
+            || a.inputs.request.key != a.hold.key
+            || a.inputs.request.semantic_digest()? != a.hold.semantic_digest
         {
             return Err(Error::Correlation);
         }
-        a.hold.bind(b)?;
-        // Structural intent binding without using attacker-supplied UTC.
-        a.intent.bind(a.hold, b, 0)?;
-        Ok(WorkerInvocationKey::from_hold(a.hold)?)
+        if a.inputs.request.requirement.policy.payment != PaymentPolicy::FreeOnly {
+            return Err(Error::Unsupported);
+        }
+        a.evidence.bind(&a.inputs)?;
+        a.admission
+            .body
+            .bind(&a.inputs, a.request.message.context.validity.issued_ms)?;
+        let v = self.node.authenticate_confirmation(a)?;
+        let signed = self
+            .node
+            .confirm(
+                a.hold,
+                &v.request,
+                &v.owner,
+                &v.admission,
+                &a.inputs,
+                &a.evidence,
+            )
+            .map_err(|_| Error::Uncertain)?;
+        let result = (|| {
+            signed.validate()?;
+            let ControlBody::NodeConfirmation(c) = &signed.message.body else {
+                return Err(Error::Correlation);
+            };
+            c.bind(request, a.hold, &a.admission.body, None)?;
+            a.request.message.context.validity.live(c.committed_ms, 0)?;
+            Ok(())
+        })();
+        result.map_err(|_: Error| Error::Uncertain)?;
+        Ok(signed)
     }
-    fn live(&mut self, a: &Assignment<'_>, v: &LiveView<'_>) -> Result<()> {
-        if self.blocked {
-            return Err(Error::Stale);
-        }
-        if self.last_now.is_some_and(|t| v.now_ms < t)
-            || self.last_mono.is_some_and(|t| v.monotonic_ms < t)
-            || self.watermark.is_some_and(|t| v.confirmed_through_ms < t)
-        {
-            self.blocked = true;
-            return Err(Error::Stale);
-        }
-        self.last_now = Some(v.now_ms);
-        self.last_mono = Some(v.monotonic_ms);
-        self.watermark = Some(v.confirmed_through_ms);
-        let b = &a.admission.body;
-        let g = &a.grant.body;
-        let r = v.registration;
-        let o = &r.observation;
-        let old = v.original_observation;
-        let registered = self
-            .registrations
-            .get(&b.worker)
-            .ok_or(Error::Unauthorized)?;
-        r.check(self.store.state.host, self.store.state.grid, v.now_ms)?;
-        let revocation = v.revocation.deadline(v.confirmed_through_ms, v.now_ms)?;
-        let max_runtime = v
-            .now_ms
-            .checked_add(a.task.requirement.policy.max_runtime_ms)
-            .ok_or(Error::Limit)?;
-        if v.owner != &a.task.key.owner
-            || v.owner_session != g.session
-            || v.owner_expires_ms <= v.now_ms
-            || b.dispatch_deadline_ms > v.owner_expires_ms
-            || b.dispatch_deadline_ms > revocation
-            || v.runtime_deadline_ms <= v.now_ms
-            || v.runtime_deadline_ms > b.dispatch_deadline_ms
-            || v.runtime_deadline_ms > max_runtime
-            || v.active_hold != a.hold
-            || v.recorded_intent != a.intent
-            || o.availability != Availability::Held
-            || r.inventory != registered.inventory
-            || r.announcement != registered.announcement
-            || o.connection != registered.observation.connection
-            || o.reported_ms != registered.observation.reported_ms
-            || o.authenticated_until_ms != registered.observation.authenticated_until_ms
-            || o.worker != old.worker
-            || o.epoch != old.epoch
-            || o.report != old.report
-            || o.connection != old.connection
-            || o.grid != old.grid
-            || o.announcement_digest != old.announcement_digest
-            || o.inventory_digest != old.inventory_digest
-            || o.reported_ms != old.reported_ms
-            || o.authenticated_until_ms != old.authenticated_until_ms
-            || o.heartbeat_ms < old.heartbeat_ms
-            || o.observed_ms < old.observed_ms
-        {
-            return Err(Error::Unauthorized);
-        }
-        o.live(
-            v.now_ms,
-            v.policy.freshness.report_ttl_ms,
-            v.policy.freshness.heartbeat_ttl_ms,
-        )?;
-        b.bind(
-            a.task,
-            g,
-            v.profile,
-            &r.announcement,
-            old,
-            &r.inventory,
-            v.offer,
-            v.policy,
-            v.now_ms,
-        )?;
-        a.intent.bind(a.hold, b, v.now_ms)?;
-        Ok(())
-    }
-    fn existing(&self, k: &WorkerInvocationKey, a: &Assignment<'_>) -> Result<Option<Invocation>> {
-        for row in &self.store.state.rows {
-            if row.hold.key == k.key || row.hold.lease == k.lease {
-                return Ok(Some(
-                    if row.key()? == *k && row.hold == *a.hold && row.intent == *a.intent {
-                        Invocation::Existing
-                    } else {
-                        Invocation::Conflict
-                    },
-                ));
-            }
-        }
-        Ok(None)
-    }
-    fn quarantine(&mut self, index: usize) -> Result<()> {
-        let mut next = self.store.state.clone();
-        next.rows[index].state = InvocationState::Unknown;
-        self.store.commit(next)
-    }
-    /// No permit escapes. Claim before any invocation, flush, then obtain a
-    /// second independently live view and invoke once under the gate.
-    pub fn invoke(
-        &mut self,
-        a: &Assignment<'_>,
-        gate: &mut impl LiveGate,
-        executor: &mut impl Executor,
-    ) -> Result<Invocation> {
-        self.store.check()?;
-        let k = self.shape(a)?;
-        // Recovery-only stores never authorize new execution. Historical
-        // dedup outcomes are read-only internal to trusted transport.
-        if self.recovery_only {
-            return self.existing(&k, a)?.ok_or(Error::RecoveryOnly);
-        }
-        let c = LeaseCorrelation::from_hold(a.hold)?;
-        let mut claimed = None;
-        let first = gate.with_live(a, |v| {
-            self.live(a, &v)?;
-            if let Some(o) = self.existing(&k, a)? {
-                return Ok(Some(o));
-            }
-            if a.hold.fence <= self.store.state.high_fence {
-                return Err(Error::Conflict);
-            }
-            if self.store.state.rows.iter().any(|r| {
-                r.active()
-                    && (r.hold.worker == a.hold.worker
-                        || r.hold.resources.overlaps(&a.hold.resources))
-            }) {
-                return Err(Error::Busy);
-            }
-            let first_mono_deadline = v
-                .monotonic_ms
-                .checked_add(
-                    v.runtime_deadline_ms
-                        .checked_sub(v.now_ms)
-                        .ok_or(Error::Stale)?,
-                )
-                .ok_or(Error::Limit)?;
-            let mut next = self.store.state.clone();
-            next.high_fence = a.hold.fence;
-            let index = next.rows.len();
-            next.rows.push(Row {
-                hold: a.hold.clone(),
-                intent: a.intent.clone(),
-                state: InvocationState::Claimed,
-                deadline: v.runtime_deadline_ms,
-                ack: None,
-                receipt: None,
-            });
-            self.store.commit(next)?;
-            claimed = Some((index, first_mono_deadline));
-            Ok(None)
-        });
-        let (index, first_mono_deadline) = match (first, claimed) {
-            (Ok(Some(o)), None) => return Ok(o),
-            (Ok(None), Some(claim)) => claim,
-            (Err(e), None) => {
-                if !matches!(e, Error::Conflict) {
-                    self.blocked = true;
-                }
-                if self.store.check().is_err() {
-                    // Commit may have reached rename/fsync even without a
-                    // successful return. No replay and no claim of absence.
-                    return Ok(Invocation::Uncertain(c));
-                }
-                return Err(e);
-            }
-            (_, Some((i, _))) => {
-                self.blocked = true;
-                let _ = self.quarantine(i);
-                return Ok(Invocation::Uncertain(c));
-            }
-            _ => {
-                self.blocked = true;
-                return Err(Error::Uncertain);
-            }
-        };
-        let deadline = self.store.state.rows[index].deadline;
-        let mut started = false;
-        let second = gate.with_live(a, |v| {
-            self.live(a, &v)?;
-            if v.runtime_deadline_ms != deadline {
+
+    pub fn invoke(&mut self, history: &InvocationHistory) -> Result<Invocation> {
+        history.validate()?;
+        let original = history.start_records()?;
+        let key = WorkerInvocationKey::from_hold(&history.hold)?;
+        let correlation = history.correlation()?;
+        // A known barrier can only be an authenticated status request. Do
+        // not obtain new authority or ask custody for another permit.
+        if history.barrier.is_some() || history.settlement_binding.is_some() {
+            let current = self.history(&correlation)?;
+            if current.task != history.task
+                || current.grant != history.grant
+                || current.admission != history.admission
+                || current.hold != history.hold
+                || current.confirm_request != history.confirm_request
+                || current.confirmation != history.confirmation
+                || current.intent != history.intent
+                || current.start != history.start
+                || current.barrier != history.barrier
+                || (history.settlement_binding.is_some()
+                    && current.settlement_binding != history.settlement_binding)
+            {
                 return Err(Error::Correlation);
             }
-            let mono = v
-                .monotonic_ms
-                .checked_add(deadline.checked_sub(v.now_ms).ok_or(Error::Stale)?)
-                .ok_or(Error::Limit)?
-                .min(first_mono_deadline);
-            if mono <= v.monotonic_ms {
-                return Err(Error::Stale);
+            return Ok(Invocation::Existing);
+        }
+        if history.task.requirement.policy.payment != PaymentPolicy::FreeOnly {
+            return Err(Error::Unsupported);
+        }
+        let v = self.node.authenticate_start(history)?;
+        // Only the Node can claim durably and return a one-use permit.
+        let claimed = self.node.claim_invocation(
+            &key,
+            &history.hold,
+            &v.confirmation,
+            original.intent,
+            &v.start,
+            &v.owner,
+            &v.admission,
+        );
+        match claimed {
+            Ok(InvocationOutcome::Existing) => Ok(Invocation::Existing),
+            Ok(InvocationOutcome::Conflict) => Ok(Invocation::Conflict),
+            Ok(InvocationOutcome::New { barrier, permit }) => {
+                if history.barrier.is_some()
+                    || ExecutionBarrier::bind_signed(
+                        &barrier,
+                        &original,
+                        barrier.message.context.validity.issued_ms,
+                    )
+                    .is_err()
+                {
+                    // Drop permit without effect. Node owns quarantine and N.
+                    drop(permit);
+                    let _ = self.node.quarantine(&correlation);
+                    return Ok(Invocation::Uncertain(correlation));
+                }
+                // The same Node's live gate consumes the opaque permit.
+                // It rechecks both clocks, authority, cap and physical
+                // continuity after its own callbacks and durable writes.
+                if self.node.invoke_once(permit).is_err() {
+                    let _ = self.node.quarantine(&correlation);
+                    return Ok(Invocation::Uncertain(correlation));
+                }
+                Ok(Invocation::Accepted {
+                    correlation,
+                    barrier,
+                })
             }
-            self.deadlines.insert(c.lease, mono);
-            // Last clock sample after the expensive structural validation.
-            // The gate still holds the live authorization boundary here.
-            let (edge_utc, edge_mono) = v.edge_clock.sample()?;
-            if edge_utc < v.now_ms
-                || edge_mono < v.monotonic_ms
-                || edge_utc >= deadline
-                || edge_mono >= mono
+            Err(_) => {
+                let _ = self.node.quarantine(&correlation);
+                Ok(Invocation::Uncertain(correlation))
+            }
+        }
+    }
+
+    /// Read only, independently authenticated. No local existence oracle.
+    pub fn history(&mut self, correlation: &LeaseCorrelation) -> Result<InvocationHistory> {
+        correlation.validate()?;
+        let h = self.node.read_history(correlation)?;
+        h.validate()?;
+        if &h.correlation()? != correlation {
+            return Err(Error::Correlation);
+        }
+        Ok(h)
+    }
+
+    pub fn fence_never_confirmed(
+        &mut self,
+        history: &InvocationHistory,
+        recovery: &SignedRecoveryBinding,
+        fence: &SignedControl,
+    ) -> Result<SignedControl> {
+        history.check_recovery(recovery)?;
+        fence.validate()?;
+        let ControlBody::RecoveryFenceRequest(f) = &fence.message.body else {
+            return Err(Error::Correlation);
+        };
+        if history.confirmation.is_some()
+            || history.intent.is_some()
+            || history.barrier.is_some()
+            || f.correlation != history.correlation()?
+            || f.confirm_request_digest != digest(history.confirm_body()?)?
+            || f.recovery_binding_digest != digest(recovery)?
+        {
+            return Err(Error::Correlation);
+        }
+        let v = self.node.authenticate_fence(history, recovery, fence)?;
+        let response = self
+            .node
+            .fence_never_confirmed(&history.hold, &v.original, &v.recovery, &v.fence)
+            .map_err(|_| Error::Uncertain)?;
+        let mut original = history.clone();
+        let proof = match &response.message.body {
+            ControlBody::NodeConfirmation(c) if c.recovery_fence_digest.is_some() => {
+                HistoricalConfirmation {
+                    response: response.clone(),
+                    fence: Some((fence.clone(), recovery.clone())),
+                }
+            }
+            ControlBody::NodeConfirmation(_) => HistoricalConfirmation {
+                response: response.clone(),
+                fence: None,
+            },
+            _ => return Err(Error::Uncertain),
+        };
+        if original.confirmation.as_ref().is_some_and(|c| c != &proof) {
+            return Err(Error::Uncertain);
+        }
+        original.confirmation = Some(proof);
+        original.validate().map_err(|_| Error::Uncertain)?;
+        Ok(response)
+    }
+
+    pub fn recover_barrier(
+        &mut self,
+        history: &InvocationHistory,
+        recovery: &SignedRecoveryBinding,
+    ) -> Result<Option<SignedControl>> {
+        history.check_recovery(recovery)?;
+        let original = history.start_records()?;
+        let v = self.node.authenticate_recovery(history, recovery)?;
+        let result = self
+            .node
+            .recover_barrier(&history.hold, &v)
+            .map_err(|_| Error::Uncertain)?;
+        if let Some(signed) = &result {
+            ExecutionBarrier::bind_signed(
+                signed,
+                &original,
+                signed.message.context.validity.issued_ms,
+            )
+            .map_err(|_| Error::Uncertain)?;
+        }
+        if history.barrier.is_some() && history.barrier != result {
+            return Err(Error::Uncertain);
+        }
+        // None is not positive no-effect evidence.
+        Ok(result)
+    }
+
+    pub fn cancel(&mut self, command: &SignedControl) -> Result<()> {
+        command.validate()?;
+        if !matches!(command.message.body, ControlBody::CancelCommand(_)) {
+            return Err(Error::Correlation);
+        }
+        let v = self.node.authenticate_cancel(command)?;
+        self.node.cancel(&v).map_err(|_| Error::Uncertain)
+    }
+
+    pub fn record_stop(&mut self, history: &InvocationHistory, proof: &ReleaseProof) -> Result<()> {
+        history.validate_proof(proof)?;
+        let v = self.node.authenticate_stop(history, proof)?;
+        self.node.record_stop(&v).map_err(|_| Error::Uncertain)
+    }
+
+    /// Read Grid's original pair, validate it against authentic Node history,
+    /// then apply its exact receipt in N. Never call Grid::settle here.
+    /// The Node CAS must treat identical reapplication as a read-only no-op.
+    pub fn settlement(
+        &mut self,
+        correlation: &LeaseCorrelation,
+        channel: &mut impl SettlementChannel,
+    ) -> Result<SignedControl> {
+        let history = self.history(correlation).map_err(|_| Error::Uncertain)?;
+        let evidence = channel
+            .read_settlement(correlation)
+            .map_err(|_| Error::Uncertain)?
+            .ok_or(Error::Uncertain)?;
+        history
+            .validate_settlement(&evidence.proof, &evidence.receipt)
+            .map_err(|_| Error::Uncertain)?;
+        let v = self
+            .node
+            .authenticate_settlement(&history, &evidence)
+            .map_err(|_| Error::Uncertain)?;
+        self.node
+            .settle(&v.proof, &v.receipt)
+            .map_err(|_| Error::Uncertain)?;
+        Ok(evidence.receipt)
+    }
+}
+
+/// Original request and typed target. These are preimages, never the
+/// authenticated current phase or authority observation.
+pub struct DataRequest<'a> {
+    pub history: &'a InvocationHistory,
+    pub target: &'a DataTarget,
+}
+pub const MAX_BUFFERED_BYTES: usize = 16 * 1024 * 1024;
+
+/// Complete privileged operations under the SAME Node integration. The
+/// implementation obtains actual current DataTicketInputs, verifies full
+/// Core binding and signatures, intersects original/current rights, mediates
+/// effects under the sole Node gate (Grid local EffectAuthority when used),
+/// persists replay/quotas and private staging, and checks UTC/mono edges.
+/// FirstEffectRead belongs inside InvocationGate::invoke_once, with its
+/// original opaque permit. The public Worker data methods cannot initiate
+/// that phase or recreate a permit. ResultCommit is independent.
+/// No callback returning a detachable permission, no default provider.
+pub trait NodeDataGate: NodeIntegration {
+    fn issue(&mut self, r: &DataRequest<'_>, ticket: &SignedDataTicket)
+        -> Result<SignedDataTicket>;
+    fn read(
+        &mut self,
+        r: &DataRequest<'_>,
+        ticket: &SignedDataTicket,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>>;
+    fn stage(&mut self, r: &DataRequest<'_>, ticket: &SignedDataTicket, bytes: &[u8])
+        -> Result<()>;
+    fn publish(&mut self, r: &DataRequest<'_>, commit: &SignedResultCommit) -> Result<()>;
+}
+impl DataRequest<'_> {
+    fn check_ticket(&self, signed: &SignedDataTicket, direction: DataAccess) -> Result<()> {
+        let h = self.history;
+        h.validate()?;
+        let original = h.start_records()?;
+        signed.validate()?;
+        self.target.validate()?;
+        let t = &signed.body;
+        let purpose = match direction {
+            DataAccess::Read => Purpose::DataAccess,
+            DataAccess::StageWrite => Purpose::StageWrite,
+            DataAccess::PublishResult => return Err(Error::Unauthorized),
+        };
+        if t.access != direction
+            || self.target.access != direction
+            || t.context.purpose != purpose
+            || t.context.audience != Audience::DataPlane
+            || t.context.audience_id != self.target.service
+            || t.target != digest(self.target)?
+            || t.payload.schema != self.target.schema
+            || t.payload.schema_digest != self.target.schema_digest
+            || t.correlation != h.correlation()?
+            || t.confirmation_digest != original.intent.confirmation_digest
+            || t.intent_digest != digest(original.intent)?
+            || t.start_evidence_digest != h.barrier.as_ref().map(digest).transpose()?
+            || t.max_execution_ms != original.intent.max_execution_ms
+        {
+            return Err(Error::Correlation);
+        }
+        if t.payload.bytes > MAX_BUFFERED_BYTES as u64 {
+            return Err(Error::Limit);
+        }
+        if direction == DataAccess::Read
+            && !h.task.requirement.inputs.0.contains(&t.payload)
+            && h.task.requirement.parameters.as_ref() != Some(&t.payload)
+        {
+            return Err(Error::Correlation);
+        }
+        if t.phase != DataPhase::Active
+            && t.context.validity.expires_ms
+                > original
+                    .intent
+                    .dispatch_deadline_ms
+                    .min(original.start_command.message.context.validity.expires_ms)
+        {
+            return Err(Error::Stale);
+        }
+        if let Some(barrier) = &h.barrier {
+            let b =
+                ExecutionBarrier::bind_signed(barrier, &original, t.context.validity.issued_ms)?;
+            if b.runtime_deadline_ms
+                .is_some_and(|end| t.context.validity.expires_ms > end)
             {
                 return Err(Error::Stale);
             }
-            self.last_now = Some(edge_utc);
-            self.last_mono = Some(edge_mono);
-            self.attempted.insert(c.lease);
-            started = true;
-            executor.start(Execution {
-                task: a.task,
-                correlation: &c,
-                resources: &a.hold.resources,
-                profile: v.profile,
-                deadline_ms: deadline,
-                monotonic_deadline_ms: mono,
-            })
-        });
-        if second.is_err() || !started {
-            self.blocked = true;
-            let _ = self.quarantine(index);
-            // A call may have escaped. Ask for cancellation only, never release.
-            if started {
-                let _ = executor.cancel(&c);
-            }
-            return Ok(Invocation::Uncertain(c));
-        }
-        let mut next = self.store.state.clone();
-        next.rows[index].state = InvocationState::Running;
-        if self.store.commit(next).is_err() {
-            self.blocked = true;
-            let _ = executor.cancel(&c);
-            return Ok(Invocation::Uncertain(c));
-        }
-        Ok(Invocation::Started(c))
-    }
-    pub fn status(&self, c: &LeaseCorrelation) -> Result<InvocationStatus> {
-        self.store.check()?;
-        let r = &self.store.state.rows[self.store.state.index(c)?];
-        Ok(InvocationStatus {
-            correlation: c.clone(),
-            state: r.state,
-            receipt: r.receipt.clone(),
-        })
-    }
-    fn cancel_local(&mut self, c: &LeaseCorrelation, executor: &mut impl Executor) -> Result<()> {
-        let i = self.store.state.index(c)?;
-        let r = &self.store.state.rows[i];
-        if !r.active() || r.state == InvocationState::AckReady {
-            return Ok(());
-        }
-        if self.store.check().is_err() {
-            // The exact historical correlation is still known in RAM.
-            // Cancellation is safe to request even if persistence is lost.
-            let _ = executor.cancel(c);
-            return Err(Error::Uncertain);
-        }
-        if r.state == InvocationState::CancelRequested {
-            return Ok(());
-        }
-        let mut next = self.store.state.clone();
-        next.rows[i].state = InvocationState::CancelRequested;
-        // Even if the journal is unavailable, request cooperative stop.
-        if self.store.commit(next).is_err() {
-            let _ = executor.cancel(c);
-            return Err(Error::Uncertain);
-        }
-        if executor.cancel(c).is_err() {
-            let _ = self.quarantine(i);
-            return Err(Error::Uncertain);
         }
         Ok(())
     }
-    pub fn cancel(
-        &mut self,
-        c: &LeaseCorrelation,
-        gate: &mut impl ControlGate,
-        executor: &mut impl Executor,
-    ) -> Result<()> {
-        gate.authorize_cancel(c)?;
-        // A cancellation can arrive before an assignment. Without an exact
-        // durable row we cannot resolve that race, so close new invocation
-        // authority rather than accept a later copy of the enqueue.
-        if self.store.state.index(c).is_err() {
-            self.blocked = true;
-        }
-        self.cancel_local(c, executor)
-    }
-    /// Trusted host tick, not remote time input. Caller must drive watchdog
-    /// and provide non-regressive trusted UTC/monotonic samples; on source
-    /// outage call invalidate. Neither path is a release proof.
-    pub fn watchdog(
-        &mut self,
-        now_ms: u64,
-        monotonic_ms: u64,
-        executor: &mut impl Executor,
-    ) -> Result<usize> {
-        if self.last_now.is_some_and(|t| now_ms < t)
-            || self.last_mono.is_some_and(|t| monotonic_ms < t)
-        {
-            return self.invalidate(executor);
-        }
-        self.last_now = Some(now_ms);
-        self.last_mono = Some(monotonic_ms);
-        let pending = self
-            .store
-            .state
-            .rows
-            .iter()
-            .filter(|r| {
-                r.active()
-                    && r.state != InvocationState::AckReady
-                    && r.state != InvocationState::CancelRequested
-                    && (self.blocked
-                        || self.recovery_only
-                        || now_ms >= r.deadline
-                        || self
-                            .deadlines
-                            .get(&r.hold.lease)
-                            .is_none_or(|d| monotonic_ms >= *d))
-            })
-            .map(|r| LeaseCorrelation::from_hold(&r.hold))
-            .collect::<loxi_core_result::Result<Vec<_>>>()?;
-        self.stop_all(pending, executor)
-    }
-    fn stop_all(
-        &mut self,
-        pending: Vec<LeaseCorrelation>,
-        executor: &mut impl Executor,
-    ) -> Result<usize> {
-        let mut failed = false;
-        for c in &pending {
-            if self.cancel_local(c, executor).is_err() {
-                failed = true;
-            }
-        }
-        if failed {
-            Err(Error::Uncertain)
-        } else {
-            Ok(pending.len())
-        }
-    }
-    pub fn invalidate(&mut self, executor: &mut impl Executor) -> Result<usize> {
-        self.blocked = true;
-        let pending = self
-            .store
-            .state
-            .rows
-            .iter()
-            .filter(|r| {
-                r.active()
-                    && r.state != InvocationState::AckReady
-                    && r.state != InvocationState::CancelRequested
-            })
-            .map(|r| LeaseCorrelation::from_hold(&r.hold))
-            .collect::<loxi_core_result::Result<Vec<_>>>()?;
-        self.stop_all(pending, executor)
-    }
-    /// Persist exact positive original-process evidence before signing. No ACK
-    /// across restart; recovery must use its own fresh authorization/proof.
-    pub fn terminal_ack(
-        &mut self,
-        c: &LeaseCorrelation,
-        authority: &mut impl OriginalStopAuthority,
-    ) -> Result<SignedAck> {
-        self.store.check()?;
-        if self.recovery_only {
-            return Err(Error::RecoveryOnly);
-        }
-        if !self.attempted.contains(&c.lease) {
-            return Err(Error::Unauthorized);
-        }
-        let i = self.store.state.index(c)?;
-        let r = &self.store.state.rows[i];
-        let ack = authority.stopped(c)?;
-        ReleaseProof::Ack(ack.clone()).matches_hold(&r.hold)?;
-        if r.ack.as_ref().is_some_and(|old| old != &ack) {
-            return Err(Error::Conflict);
-        }
-        if let Some(receipt) = &r.receipt {
-            receipt.matches_proof(&ReleaseProof::Ack(ack.clone()))?;
-        }
-        if r.ack.is_none() {
-            let mut next = self.store.state.clone();
-            next.rows[i].ack = Some(ack.clone());
-            next.rows[i].state = InvocationState::AckReady;
-            self.store.commit(next)?;
-        }
-        let signature = authority.sign_ack(&ack)?;
-        Ok(SignedAck { ack, signature })
-    }
-    /// Receipt CAS; no release on local terminal/TTL/cancel. Only actual
-    /// authenticated Grid receipt plus exact independent positive proof.
-    pub fn settle(
-        &mut self,
-        proof: &ReleaseProof,
-        receipt: &SettlementReceipt,
-        authority: &mut impl SettlementAuthority,
-    ) -> Result<SettlementReceipt> {
-        self.store.check()?;
-        let i = self.store.state.index(proof.correlation())?;
-        let r = &self.store.state.rows[i];
-        proof.matches_hold(&r.hold)?;
-        receipt.matches_proof(proof)?;
-        match proof {
-            ReleaseProof::Ack(a) if r.ack.as_ref() != Some(a) => return Err(Error::Correlation),
-            ReleaseProof::NeverDispatched(_) => return Err(Error::Unsupported),
-            _ => {}
-        }
-        authority.authenticate_receipt(&r.hold, proof, receipt)?;
-        if let Some(old) = &r.receipt {
-            return if old == receipt {
-                Ok(old.clone())
-            } else {
-                Err(Error::Conflict)
-            };
-        }
-        let mut next = self.store.state.clone();
-        next.rows[i].receipt = Some(receipt.clone());
-        next.rows[i].state = InvocationState::Settled;
-        self.store.commit(next)?;
-        self.deadlines.remove(&receipt.correlation.lease);
-        Ok(receipt.clone())
-    }
-    /// Structural data-ticket checks only. There is no approved live data
-    /// gate or provider bridge, therefore all data effects stay unavailable.
-    pub fn data_access(
-        &self,
-        a: &Assignment<'_>,
-        ticket: &SignedDataTicket,
-        audience: ServiceId,
-        direction: DataAccess,
-    ) -> Result<()> {
-        self.store.check()?;
-        self.shape(a)?;
-        ticket.validate()?;
-        let t = &ticket.body;
-        if t.context.audience_id != audience
-            || t.access != direction
-            || t.key != a.task.key
-            || t.grant != a.grant.body.grant
-            || t.lease != a.hold.lease
-            || t.admission_digest != a.hold.admission_digest
-            || t.profile != a.admission.body.profile
-            || t.worker != a.hold.worker
-            || t.epoch != a.hold.epoch
-            || t.report != a.hold.report
-            || t.connection != a.hold.connection
-            || t.fence != a.hold.fence
-            || t.resources_digest != digest(&a.hold.resources)?
-            || t.context.validity.expires_ms > a.intent.dispatch_deadline_ms
-            || (direction == DataAccess::Read
-                && !a.task.requirement.inputs.0.contains(&t.payload)
-                && a.task.requirement.parameters.as_ref() != Some(&t.payload))
+    fn check_publish(&self, signed: &SignedResultCommit) -> Result<()> {
+        let h = self.history;
+        h.validate()?;
+        let original = h.start_records()?;
+        signed.validate()?;
+        self.target.validate()?;
+        let c = &signed.body;
+        let barrier = h.barrier.as_ref().ok_or(Error::Correlation)?;
+        let b = ExecutionBarrier::bind_signed(barrier, &original, c.context.validity.issued_ms)?;
+        if self.target.access != DataAccess::PublishResult
+            || h.task.requirement.result_target.as_ref() != Some(self.target)
+            || c.context.purpose != Purpose::ResultPublication
+            || c.context.audience != Audience::DataPlane
+            || c.context.audience_id != self.target.service
+            || c.target != digest(self.target)?
+            || c.correlation != h.correlation()?
+            || c.confirmation_digest != original.intent.confirmation_digest
+            || c.intent_digest != digest(original.intent)?
+            || c.start_evidence_digest != digest(barrier)?
+            || c.payload.schema != self.target.schema
+            || c.payload.schema_digest != self.target.schema_digest
         {
             return Err(Error::Correlation);
         }
-        Err(Error::Unsupported)
+        if c.payload.bytes > MAX_BUFFERED_BYTES as u64 {
+            return Err(Error::Limit);
+        }
+        if b.runtime_deadline_ms
+            .is_some_and(|end| c.context.validity.expires_ms > end)
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
     }
 }
-mod loxi_core_result {
-    pub type Result<T> = std::result::Result<T, loxi_core::Error>;
+fn check_bytes(payload: &PayloadRef, bytes: &[u8]) -> Result<()> {
+    if bytes.len() > MAX_BUFFERED_BYTES || bytes.len() as u64 != payload.bytes {
+        return Err(Error::Limit);
+    }
+    if Digest(Sha256::digest(bytes).into()) != payload.content {
+        return Err(Error::Correlation);
+    }
+    Ok(())
+}
+impl<N: NodeDataGate> Worker<'_, N> {
+    pub fn issue(
+        &mut self,
+        r: &DataRequest<'_>,
+        ticket: &SignedDataTicket,
+    ) -> Result<SignedDataTicket> {
+        r.check_ticket(ticket, ticket.body.access)?;
+        if ticket.body.phase == DataPhase::FirstEffectRead {
+            return Err(Error::Unauthorized);
+        }
+        let accepted = self.node.issue(r, ticket)?;
+        if accepted != *ticket {
+            return Err(Error::Uncertain);
+        }
+        Ok(accepted)
+    }
+    pub fn read(&mut self, r: &DataRequest<'_>, ticket: &SignedDataTicket) -> Result<Vec<u8>> {
+        r.check_ticket(ticket, DataAccess::Read)?;
+        if ticket.body.phase == DataPhase::FirstEffectRead {
+            return Err(Error::Unauthorized);
+        }
+        let bytes = self.node.read(r, ticket, MAX_BUFFERED_BYTES)?;
+        check_bytes(&ticket.body.payload, &bytes)?;
+        Ok(bytes)
+    }
+    pub fn stage(
+        &mut self,
+        r: &DataRequest<'_>,
+        ticket: &SignedDataTicket,
+        bytes: &[u8],
+    ) -> Result<()> {
+        r.check_ticket(ticket, DataAccess::StageWrite)?;
+        check_bytes(&ticket.body.payload, bytes)?;
+        self.node.stage(r, ticket, bytes)
+    }
+    pub fn publish(&mut self, r: &DataRequest<'_>, commit: &SignedResultCommit) -> Result<()> {
+        r.check_publish(commit)?;
+        self.node.publish(r, commit)
+    }
 }
