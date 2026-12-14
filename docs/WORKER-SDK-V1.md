@@ -11,9 +11,9 @@ process supervisor, sandbox, data provider, scheduler or network service.
 
 | Dependency | Git revision | Tree | Scope |
 |---|---|---|---|
-| Core | `438486424682d558ef21d7c5b81b175b64a5f6d4` | `15400f9367ad2cc5ec02dd6683c8fbb0e3850e7f` | runtime |
-| Grid | `2657c1ef866b0c2fa072f37a2bd9d14a7ab954fc` | `f831ac5697799e535519943a9d324408287cce38` | dev only |
-| Architect SDK | `f87afc5b592844bd741bc6685e3f4ea131ab3c75` | `918cfbed214f6f190a5c8dc0c5ad3dfc503096d6` | dev only |
+| Core | `2a3c70f922e6e23b1352fc591cf28d41969c605f` | `149b3088908c91c746115c21d6c8be3bf450462c` | runtime |
+| Grid | `00f00bfe0cbb725fec0e3dab828e91db81671eb6` | `1be11dabc7e1195e84e15ec8ae3b32977af19fef` | dev only |
+| Architect SDK | `203eda4ef5296dda256ef11615372fccdef357cd` | `5119940de93cee0e47ffd002fa0df5b91d596562` | dev only |
 
 One Core; no new dependency. fs2/serde/serde_json are now only test dependencies.
 The fixture support is adapted from the pinned Architect integration and adds
@@ -112,26 +112,27 @@ preserve these properties across actual process/storage failures.
 
 ## Reproduction and evidence
 
-Rust 1.88.0, aarch64-apple-darwin. Existing shared offline Cargo home under
-`../loxi-orchestrator-contract/target/c2-contract/cargo-home`; the exact
-Architect object was seeded from the verified local `loxi-architect-sdk-duration-qa`
-checkout into Cargo's existing repository-name/hash cache location using
-Git file-only transport. No path dependency or network; missing cache is a
-blocker, not permission to download. Target separate; debug info and incremental
+Exact Rust 1.100.1, pinned in `rust-toolchain.toml`, installed without changing
+the global default. Existing shared offline Cargo home under
+`../loxi-orchestrator-contract/target/c2-contract/cargo-home`; exact Git
+objects must be available in the existing cache from the verified local
+repositories. No path dependency or network; missing cache is a blocker,
+not permission to download. Target separate; debug info and incremental
 builds disabled for available disk space.
 
 ```sh
-export PATH="$HOME/.rustup/toolchains/1.88.0-aarch64-apple-darwin/bin:$PATH"
+rustup run 1.100.1 rustc --version
+rustup run 1.100.1 cargo --version
 export CARGO_HOME="$(cd ../loxi-orchestrator-contract/target/c2-contract/cargo-home && pwd)"
 export CARGO_TARGET_DIR="$PWD/target/worker-duration-node"
 export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-cargo fmt --all --check
-cargo check --all-targets --offline --locked
-cargo test --all-targets --offline --locked
-cargo doc --no-deps --offline --locked
-cargo test --doc --offline --locked
-cargo tree --offline --locked -i loxi-core
+rustup run 1.100.1 cargo fmt --all -- --check
+rustup run 1.100.1 cargo check --all-targets --offline --locked
+rustup run 1.100.1 cargo test --all-targets --offline --locked -- --test-threads=1
+rustup run 1.100.1 cargo doc --no-deps --offline --locked
+rustup run 1.100.1 cargo test --doc --offline --locked -- --test-threads=1
+rustup run 1.100.1 cargo tree --offline --locked -i loxi-core
 git diff --check
 ```
 
